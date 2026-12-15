@@ -40,6 +40,7 @@ import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.web.multipart.MultipartFile;
 
 import org.openmrs.module.owa.utils.OwaUtils;
+import org.openmrs.module.owa.utils.InvalidAppFileException;
 
 /**
  * @author Saptarshi Purkayastha
@@ -111,40 +112,61 @@ public class OwaRestController {
 		if(Context.hasPrivilege("Manage OWA")){
 			String message;
 			HttpSession session = request.getSession();
+			if (!ModuleUtil.allowAdmin()) {
+				message = messageSourceService.getMessage("owa.upload_not_allowed");
+				session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+				response.sendError(HttpServletResponse.SC_FORBIDDEN, message);
+				return appList;
+			}
 			if (!file.isEmpty()) {
-				String fileName = OwaUtils.removeVersionNumber(file.getOriginalFilename());
-				File uploadedFile = new File(file.getOriginalFilename());
-				file.transferTo(uploadedFile);
-				try (ZipFile zip = new ZipFile(uploadedFile)) {
-					if (zip.size() == 0) {
-						message = messageSourceService.getMessage("owa.blank_zip");
-						uploadedFile.delete();
-						log.warn("Zip file is empty");
-						session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
-						response.sendError(500, message);
-					} else {
-						ZipEntry entry = zip.getEntry("manifest.webapp");
-						if (entry == null) {
-							message = messageSourceService.getMessage("owa.manifest_not_found");
-							log.warn("Manifest file could not be found in app");
-							uploadedFile.delete();
+				String fileName;
+				try {
+					fileName = OwaUtils.removeVersionNumber(OwaUtils.validateFileName(file.getOriginalFilename()));
+				}
+				catch (InvalidAppFileException e) {
+					log.warn(e.getMessage());
+					message = messageSourceService.getMessage("owa.invalid_file_name");
+					session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+					response.sendError(HttpServletResponse.SC_BAD_REQUEST, message);
+					return appList;
+				}
+				File uploadedFile = File.createTempFile("owa-upload", ".zip");
+				try {
+					file.transferTo(uploadedFile);
+					try (ZipFile zip = new ZipFile(uploadedFile)) {
+						if (zip.size() == 0) {
+							message = messageSourceService.getMessage("owa.blank_zip");
+							log.warn("Zip file is empty");
 							session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
 							response.sendError(500, message);
 						} else {
-							String contextPath = request.getScheme() + "://" + request.getServerName() + ":"
-									+ request.getServerPort() + request.getContextPath();
-							appManager.installApp(uploadedFile, fileName, contextPath);
-							uploadedFile.delete();
-							message = messageSourceService.getMessage("owa.app_installed");
-							session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
+							ZipEntry entry = zip.getEntry("manifest.webapp");
+							if (entry == null) {
+								message = messageSourceService.getMessage("owa.manifest_not_found");
+								log.warn("Manifest file could not be found in app");
+								session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+								response.sendError(500, message);
+							} else {
+								String contextPath = request.getScheme() + "://" + request.getServerName() + ":"
+										+ request.getServerPort() + request.getContextPath();
+								appManager.installApp(uploadedFile, fileName, contextPath);
+								message = messageSourceService.getMessage("owa.app_installed");
+								session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
+							}
 						}
+					} catch (InvalidAppFileException e) {
+						message = e.getMessage();
+						log.warn(message);
+						session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+						response.sendError(HttpServletResponse.SC_BAD_REQUEST, message);
+					} catch (Exception e) {
+						message = e.getMessage();
+						log.warn(message);
+						session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+						response.sendError(500, message);
 					}
-				} catch (Exception e) {
-					message = e.getMessage();
-					log.warn(message);
+				} finally {
 					uploadedFile.delete();
-					session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
-					response.sendError(500, message);
 				}
 			}
 			appManager.reloadApps();
@@ -164,6 +186,12 @@ public class OwaRestController {
 
 		if (Context.hasPrivilege("Manage OWA")) {
 			HttpSession session = request.getSession();
+			if (!ModuleUtil.allowAdmin()) {
+				message = messageSourceService.getMessage("owa.upload_not_allowed");
+				session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+				response.sendError(HttpServletResponse.SC_FORBIDDEN, message);
+				return new ResponseEntity<List<App>>(HttpStatus.FORBIDDEN);
+			}
 			URL downloadUrl = null;
 			String installUrl = urlObject.getUrlValue();
 
@@ -185,6 +213,7 @@ public class OwaRestController {
 					response.sendError(400, message);
 					return new ResponseEntity<List<App>>(HttpStatus.BAD_REQUEST);
 				}
+				OwaUtils.validateFileName(fileName);
 				InputStream inputStream = ModuleUtil.getURLStream(downloadUrl);
 				log.info("Url pathname: " + downloadUrl.getPath());
 				File file = ModuleUtil.insertModuleFile(inputStream, fileName);
@@ -219,6 +248,12 @@ public class OwaRestController {
 							return new ResponseEntity<List<App>>(appList, HttpStatus.OK);
 						}
 					}
+				}catch(InvalidAppFileException e){
+					log.warn(e.getMessage());
+					file.delete();
+					session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, e.getMessage());
+					response.sendError(400, e.getMessage());
+					return new ResponseEntity<List<App>>(HttpStatus.BAD_REQUEST);
 				}catch(Exception e){
 					message = messageSourceService.getMessage("owa.not_a_zip");
 					log.warn("App is not a zip archive");
@@ -227,6 +262,13 @@ public class OwaRestController {
 					response.sendError(400, message);
 					return new ResponseEntity<List<App>>(HttpStatus.BAD_REQUEST);
 				}
+			}
+			catch (InvalidAppFileException e) {
+				log.warn(e.getMessage());
+				message = messageSourceService.getMessage("owa.invalid_file_name");
+				session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+				response.sendError(HttpServletResponse.SC_BAD_REQUEST, message);
+				return new ResponseEntity<List<App>>(HttpStatus.BAD_REQUEST);
 			}
 			catch (FileNotFoundException e) {
 				log.warn(e.getMessage());

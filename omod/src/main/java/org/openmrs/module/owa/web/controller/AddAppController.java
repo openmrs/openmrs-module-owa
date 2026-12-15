@@ -38,8 +38,10 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 import org.openmrs.api.context.Context;
 import org.openmrs.messagesource.MessageSourceService;
+import org.openmrs.module.ModuleUtil;
 import org.openmrs.module.owa.AppManager;
 import org.openmrs.module.owa.utils.OwaUtils;
+import org.openmrs.module.owa.utils.InvalidAppFileException;
 import org.openmrs.web.WebConstants;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -66,55 +68,72 @@ public class AddAppController {
 	private String message;
 	
 	@RequestMapping(value = "/module/owa/addApp.htm", method = RequestMethod.POST)
-        public String upload(@RequestParam("file") MultipartFile file, HttpServletRequest request) throws IOException {
-                if(Context.hasPrivilege("Manage OWA")){
-                        HttpSession session = request.getSession();		
-                        if (!file.isEmpty()) {
-                            String fileName = file.getOriginalFilename();
-                            File uploadedFile = new File(file.getOriginalFilename());
-                            file.transferTo(uploadedFile);            
-                                try (ZipFile zip = new ZipFile(uploadedFile)){                                	
-                                    if(zip.size() == 0){
-                                        message = messageSourceService.getMessage("owa.blank_zip");
-                                        log.warn("Zip file is empty");       
-                                        session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message); 
-                                        return "redirect:manage.form";
-                                        }
-                                    ZipEntry entry = zip.getEntry("manifest.webapp");
-                                    if (entry == null) {
-                                        message = messageSourceService.getMessage("owa.manifest_not_found");
-                                        log.warn("Manifest file could not be found in app");
-                                        uploadedFile.delete();
-                                        session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
-                                    } 
-                                    else {                                    	
-                                    	message = appManager.extractMissingRequirementsMessage(uploadedFile, appManager.getStartedModules());
-                                    	if (!("".equals(message))) {
-                                    		
-                                    		//display error message for owa apps that need requirements first installed
-                                    		message = messageSourceService.getMessage("owa.missing_app_requirements") + message;
-                                    		log.warn(message);
-                                    		session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
-                                    	}else {
-                                    		
-                                    		//for owa apps that do not need any requirements
-	                                        String contextPath = request.getScheme() + "://" + request.getServerName() + ":"
-	                                                + request.getServerPort() + request.getContextPath();
-	                                        appManager.installApp(uploadedFile, fileName, contextPath);
-	                                        message = messageSourceService.getMessage("owa.app_installed");
-	                                        session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
-                                    	}
-                                    }
-                                }
-                                catch(Exception e) {
-                                    message = e.getMessage();                                    	
-                                        log.warn(message);                                        
-                                    uploadedFile.delete();
-                                    session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
-                                    return "redirect:manage.form";
-                                }
-                        }
-                }
-                return "redirect:manage.form";
+	public String upload(@RequestParam("file") MultipartFile file, HttpServletRequest request) throws IOException {
+		if (!Context.hasPrivilege("Manage OWA")) {
+			return "redirect:manage.form";
+		}
+		HttpSession session = request.getSession();
+		if (!ModuleUtil.allowAdmin()) {
+			session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, messageSourceService.getMessage("owa.upload_not_allowed"));
+			return "redirect:manage.form";
+		}
+		if (file.isEmpty()) {
+			return "redirect:manage.form";
+		}
+		
+		String fileName;
+		try {
+			fileName = OwaUtils.validateFileName(file.getOriginalFilename());
+		}
+		catch (InvalidAppFileException e) {
+			log.warn(e.getMessage());
+			session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, messageSourceService.getMessage("owa.invalid_file_name"));
+			return "redirect:manage.form";
+		}
+		
+		File uploadedFile = File.createTempFile("owa-upload", ".zip");
+		try {
+			file.transferTo(uploadedFile);
+			try (ZipFile zip = new ZipFile(uploadedFile)) {
+				if (zip.size() == 0) {
+					message = messageSourceService.getMessage("owa.blank_zip");
+					log.warn("Zip file is empty");
+					session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+					return "redirect:manage.form";
+				}
+				ZipEntry entry = zip.getEntry("manifest.webapp");
+				if (entry == null) {
+					message = messageSourceService.getMessage("owa.manifest_not_found");
+					log.warn("Manifest file could not be found in app");
+					session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+				} else {
+					message = appManager.extractMissingRequirementsMessage(uploadedFile, appManager.getStartedModules());
+					if (!("".equals(message))) {
+						
+						//display error message for owa apps that need requirements first installed
+						message = messageSourceService.getMessage("owa.missing_app_requirements") + message;
+						log.warn(message);
+						session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
+					} else {
+						
+						//for owa apps that do not need any requirements
+						String contextPath = request.getScheme() + "://" + request.getServerName() + ":"
+						        + request.getServerPort() + request.getContextPath();
+						appManager.installApp(uploadedFile, fileName, contextPath);
+						message = messageSourceService.getMessage("owa.app_installed");
+						session.setAttribute(WebConstants.OPENMRS_MSG_ATTR, message);
+					}
+				}
+			}
+			catch (Exception e) {
+				message = e.getMessage();
+				log.warn(message);
+				session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR, message);
+			}
+		}
+		finally {
+			uploadedFile.delete();
+		}
+		return "redirect:manage.form";
 	}
 }

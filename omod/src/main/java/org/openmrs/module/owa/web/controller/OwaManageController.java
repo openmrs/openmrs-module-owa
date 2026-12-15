@@ -13,6 +13,7 @@ import org.openmrs.module.owa.App;
 import org.openmrs.module.owa.AppManager;
 import org.openmrs.module.owa.filter.OwaFilter;
 import org.openmrs.util.OpenmrsUtil;
+import org.openmrs.web.WebConstants;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.ModelMap;
@@ -22,6 +23,7 @@ import org.springframework.web.bind.annotation.RequestMethod;
 import org.springframework.web.bind.annotation.RequestParam;
 
 import javax.servlet.http.HttpServletRequest;
+import javax.servlet.http.HttpSession;
 import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
@@ -51,13 +53,17 @@ public class OwaManageController {
 	}
 	
 	@RequestMapping(value = "/deleteApp.htm", method = RequestMethod.GET)
-	public String deleteApp(@RequestParam("appName") String appName,
-	        @RequestParam(value = "returnURL", required = false) String returnURL, ModelMap model) {
+	public String deleteApp(@RequestParam("appName") String appName, ModelMap model, HttpSession session) {
 		if (appName != null && Context.hasPrivilege("Manage OWA")) {
-			appManager.deleteApp(appName);
-			model.clear();
+			if (ModuleUtil.allowAdmin()) {
+				appManager.deleteApp(appName);
+				model.clear();
+			} else {
+				session.setAttribute(WebConstants.OPENMRS_ERROR_ATTR,
+				    Context.getMessageSourceService().getMessage("owa.delete_not_allowed"));
+			}
 		}
-		return returnURL != null ? returnURL : "redirect:manage.form";
+		return "redirect:manage.form";
 	}
 	
 	@RequestMapping(value = "/manager.form", method = RequestMethod.GET)
