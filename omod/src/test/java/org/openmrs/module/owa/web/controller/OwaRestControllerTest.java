@@ -6,14 +6,17 @@ import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
 import org.openmrs.GlobalProperty;
+import org.openmrs.api.APIAuthenticationException;
 import org.openmrs.api.context.Context;
 import org.openmrs.api.context.ServiceContext;
 import org.openmrs.messagesource.MessageSourceService;
+import org.openmrs.module.ModuleConstants;
 import org.openmrs.module.ModuleUtil;
 import org.openmrs.module.owa.App;
 import org.openmrs.module.owa.AppManager;
 import org.openmrs.web.WebConstants;
 import org.openmrs.web.test.BaseModuleWebContextSensitiveTest;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
@@ -24,7 +27,16 @@ import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FilenameFilter;
+import java.nio.file.Files;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Properties;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import java.util.zip.ZipOutputStream;
 import java.util.List;
 
 public class OwaRestControllerTest extends BaseModuleWebContextSensitiveTest {
@@ -32,6 +44,8 @@ public class OwaRestControllerTest extends BaseModuleWebContextSensitiveTest {
 	MessageSourceService originalMessageSourceService;
 	
 	MessageSourceService messageSourceService;
+	
+	Properties originalRuntimeProperties;
 	
 	public OwaRestControllerTest() {
 		
@@ -45,11 +59,213 @@ public class OwaRestControllerTest extends BaseModuleWebContextSensitiveTest {
 		Context.getAdministrationService().saveGlobalProperty(new GlobalProperty(AppManager.KEY_APP_FOLDER_PATH, "owa"));
 	}
 	
+	@Before
+	public void allowWebAdmin() {
+		originalRuntimeProperties = Context.getRuntimeProperties();
+		setAllowWebAdmin(true);
+	}
+	
 	@After
 	public void restoreOriginalMessageSourceService() {
 		if (originalMessageSourceService != null) {
 			ServiceContext.getInstance().setMessageSourceService(originalMessageSourceService);
 		}
+	}
+	
+	@After
+	public void restoreRuntimeProperties() {
+		Context.setRuntimeProperties(originalRuntimeProperties);
+	}
+	
+	/** Points the app folder at a new empty temp directory, so files left by earlier runs can't affect a test. */
+	private File useTempAppFolder() throws Exception {
+		File owaDir = Files.createTempDirectory("owa").toFile();
+		Context.getAdministrationService().saveGlobalProperty(
+		    new GlobalProperty(AppManager.KEY_APP_FOLDER_PATH, owaDir.getPath()));
+		return owaDir;
+	}
+	
+	private void setAllowWebAdmin(boolean allow) {
+		Properties props = Context.getRuntimeProperties();
+		props.setProperty(ModuleConstants.RUNTIMEPROPERTY_ALLOW_ADMIN, String.valueOf(allow));
+		Context.setRuntimeProperties(props);
+	}
+	
+	private OwaRestController getController() {
+		return (OwaRestController) applicationContext.getBean("owaRestController");
+	}
+	
+	private MockMultipartFile designerZip(String originalFilename) throws Exception {
+		return new MockMultipartFile("file", originalFilename, "application/zip",
+		        new FileInputStream(new File("src/test/resources/designer.zip")));
+	}
+	
+	@Test
+	public void upload_shouldReturnForbiddenWhenWebAdminIsDisabled() throws Exception {
+		setAllowWebAdmin(false);
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/addapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		
+		File owaDir = useTempAppFolder();
+		
+		getController().upload(designerZip("owa-forbidden-upload.zip"), request, response);
+		
+		Assert.assertEquals(403, response.getStatus());
+		Assert.assertArrayEquals(new String[0], owaDir.list());
+	}
+	
+	@Test
+	public void install_shouldReturnForbiddenWhenWebAdminIsDisabled() throws Exception {
+		setAllowWebAdmin(false);
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/installapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		String url = new File("src/test/resources/designer.zip").getAbsoluteFile().toURI().toString()
+		        + "#file_path=owa-forbidden-install.zip";
+		
+		File owaDir = useTempAppFolder();
+		
+		ResponseEntity<List<App>> result = getController().install(new InstallAppRequestObject(url), request, response);
+		
+		Assert.assertEquals(HttpStatus.FORBIDDEN, result.getStatusCode());
+		Assert.assertArrayEquals(new String[0], owaDir.list());
+	}
+	
+	@Test
+	public void upload_shouldReturnBadRequestForFileNameWithDirectory() throws Exception {
+		File owaDir = useTempAppFolder();
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/addapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		// this fixture sets deployed.owa.name, so the upload's file name is only rejected by the controller
+		MockMultipartFile upload = new MockMultipartFile("file", "../owa-other-dir-test.zip", "application/zip",
+		        new FileInputStream(new File("src/test/resources/refapp-uicommons-customized.zip")));
+		
+		getController().upload(upload, request, response);
+		
+		Assert.assertEquals(400, response.getStatus());
+		Assert.assertArrayEquals(new String[0], owaDir.list());
+	}
+	
+	@Test
+	public void install_shouldReturnBadRequestForFilePathWithDirectory() throws Exception {
+		File inParent = new File(ModuleUtil.getModuleRepository().getParentFile(), "owa-other-dir-test.zip");
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/installapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		// the fragment is ignored when opening a file: URL, but OwaUtils.getFileName() still reads file_path from it
+		// refapp-uicommons-customized.zip sets deployed.owa.name, so file_path only reaches insertModuleFile
+		String url = new File("src/test/resources/refapp-uicommons-customized.zip").getAbsoluteFile().toURI()
+		        .toString() + "#file_path=../owa-other-dir-test.zip";
+		try {
+			ResponseEntity<List<App>> result = getController().install(new InstallAppRequestObject(url), request,
+			    response);
+			
+			Assert.assertEquals(HttpStatus.BAD_REQUEST, result.getStatusCode());
+			Assert.assertFalse(inParent.exists());
+		}
+		finally {
+			inParent.delete();
+		}
+	}
+	
+	@Test
+	public void install_shouldReturnBadRequestWhenFilePathHasNoZipAfterIt() throws Exception {
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/installapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		String url = new File("src/test/resources/designer.zip").getAbsoluteFile().toURI().toString()
+		        + "#file_path=designer";
+		
+		ResponseEntity<List<App>> result = getController().install(new InstallAppRequestObject(url), request, response);
+		
+		Assert.assertEquals(HttpStatus.BAD_REQUEST, result.getStatusCode());
+	}
+	
+	@Test
+	public void upload_shouldReturnBadRequestForInvalidArchiveEntry() throws Exception {
+		File zip = File.createTempFile("owa-invalid-entry", ".zip");
+		try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+			out.putNextEntry(new ZipEntry("manifest.webapp"));
+			out.write("{\"name\":\"invalid-entry\"}".getBytes("UTF-8"));
+			out.closeEntry();
+			out.putNextEntry(new ZipEntry("../other-dir.txt"));
+			out.write("content".getBytes("UTF-8"));
+			out.closeEntry();
+		}
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/addapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		try {
+			getController().upload(
+			    new MockMultipartFile("file", "invalid-entry.zip", "application/zip", new FileInputStream(zip)), request,
+			    response);
+			
+			Assert.assertEquals(400, response.getStatus());
+		}
+		finally {
+			zip.delete();
+		}
+	}
+	
+	@Test
+	public void upload_shouldDeleteTempFileWhenSavingUploadFails() throws Exception {
+		MockMultipartFile failing = new MockMultipartFile("file", "designer.zip", "application/zip", new byte[] { 1 }) {
+			
+			@Override
+			public void transferTo(File dest) throws IOException {
+				throw new IOException("disk full");
+			}
+		};
+		int before = countTempUploads();
+		
+		try {
+			getController().upload(failing, new MockHttpServletRequest("POST", "/rest/owa/addapp"),
+			    new MockHttpServletResponse());
+		}
+		catch (IOException expected) {}
+		
+		Assert.assertEquals(before, countTempUploads());
+	}
+	
+	private int countTempUploads() {
+		String[] uploads = new File(System.getProperty("java.io.tmpdir")).list(
+			new FilenameFilter() {
+				public boolean accept(File dir, String name) {
+					return name.startsWith("owa-upload");
+				}
+			}
+		);
+		return uploads == null ? 0 : uploads.length;
+	}
+	
+	@Test
+	public void install_shouldReturnBadRequestForInvalidDeployedName() throws Exception {
+		File zip = File.createTempFile("owa-invalid-deployed-name", ".zip");
+		try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+			out.putNextEntry(new ZipEntry("manifest.webapp"));
+			out.write("{\"name\":\"invalid\",\"deployed.owa.name\":\"../owa-other-dir-app\"}".getBytes("UTF-8"));
+			out.closeEntry();
+		}
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/rest/owa/installapp");
+		MockHttpServletResponse response = new MockHttpServletResponse();
+		String url = zip.toURI().toString() + "#file_path=owa-invalid-deployed-name.zip";
+		try {
+			ResponseEntity<List<App>> result = getController().install(new InstallAppRequestObject(url), request,
+			    response);
+			
+			Assert.assertEquals(HttpStatus.BAD_REQUEST, result.getStatusCode());
+			Assert.assertEquals("Invalid file name: ../owa-other-dir-app",
+			    request.getSession().getAttribute(WebConstants.OPENMRS_ERROR_ATTR));
+		}
+		finally {
+			zip.delete();
+		}
+	}
+	
+	@Test(expected = APIAuthenticationException.class)
+	public void updateSettings_shouldRequireManageGlobalPropertiesPrivilege() throws Exception {
+		Context.logout();
+		Context.addProxyPrivilege("Manage OWA");
+		List<GlobalProperty> settings = new ArrayList<>(Collections.singletonList(new GlobalProperty(
+		        AppManager.KEY_APP_FOLDER_PATH, "/tmp/elsewhere")));
+		
+		getController().updateSettings(settings);
 	}
 	
 	@Test

@@ -1,5 +1,6 @@
 package org.openmrs.module.owa.impl;
 
+import org.apache.commons.io.FileUtils;
 import org.hamcrest.BaseMatcher;
 import org.hamcrest.Description;
 import org.hamcrest.Matcher;
@@ -15,18 +16,23 @@ import org.openmrs.module.Module;
 import org.openmrs.module.owa.App;
 import org.openmrs.module.owa.AppManager;
 import org.openmrs.module.owa.OwaListener;
+import org.openmrs.module.owa.utils.InvalidAppFileException;
 import org.openmrs.web.test.BaseModuleWebContextSensitiveTest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.util.ReflectionUtils;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Method;
 import java.net.URL;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import static org.hamcrest.CoreMatchers.is;
 import static org.hamcrest.CoreMatchers.not;
@@ -128,6 +134,67 @@ public class DefaultAppManagerTest extends BaseModuleWebContextSensitiveTest {
 		
 		//then check if marker file has been deployed
 		assertThat(new File(destinationDirectory, "otherdistro.marker"), exists());
+	}
+	
+	@Test
+	public void shouldRejectInvalidArchiveEntry() throws Exception {
+		File zip = writeZip("invalid-entry.zip", "{\"name\":\"invalid-entry\"}", "../other-dir.txt");
+		
+		try {
+			appManager.installApp(zip, "invalid-entry.zip", "http://localhost:8080");
+			Assert.fail("expected InvalidAppFileException");
+		}
+		catch (InvalidAppFileException expected) {}
+		
+		assertThat(new File(owaDir, "other-dir.txt"), not(exists()));
+		assertThat(new File(owaDir, "invalid-entry"), not(exists()));
+	}
+	
+	@Test
+	public void shouldNotDeleteInstalledAppWhenRejectingInvalidArchiveEntry() throws Exception {
+		appManager.installApp(getFile("/designer.zip"), "designer.zip", "http://localhost:8080");
+		File zip = writeZip("designer-invalid-entry.zip", "{\"name\":\"Polymer designer\"}", "../other-dir.txt");
+		
+		try {
+			appManager.installApp(zip, "designer.zip", "http://localhost:8080");
+			Assert.fail("expected InvalidAppFileException");
+		}
+		catch (InvalidAppFileException expected) {}
+		
+		assertThat(findApp("Polymer designer"), notNullValue());
+		assertThat(new File(owaDir, "designer/manifest.webapp"), exists());
+	}
+	
+	@Test
+	public void shouldRejectInvalidDeployedName() throws Exception {
+		File zip = writeZip("invalid-deployed-name.zip", "{\"name\":\"invalid-deployed-name\",\"deployed.owa.name\":\"../owa-other-dir-app\"}",
+		    "index.html");
+		File appInParent = new File(owaDir.getParentFile(), "owa-other-dir-app");
+		
+		try {
+			appManager.installApp(zip, "invalid-deployed-name.zip", "http://localhost:8080");
+			Assert.fail("expected InvalidAppFileException");
+		}
+		catch (InvalidAppFileException expected) {}
+		finally {
+			assertThat(appInParent, not(exists()));
+			FileUtils.deleteQuietly(appInParent);
+		}
+	}
+	
+	/** Writes a zip into owaDir containing {@code manifest} as manifest.webapp plus an empty file per extra entry. */
+	private File writeZip(String name, String manifest, String... entries) throws IOException {
+		File zip = new File(owaDir, name);
+		try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
+			out.putNextEntry(new ZipEntry("manifest.webapp"));
+			out.write(manifest.getBytes("UTF-8"));
+			out.closeEntry();
+			for (String entry : entries) {
+				out.putNextEntry(new ZipEntry(entry));
+				out.closeEntry();
+			}
+		}
+		return zip;
 	}
 	
 	private App findApp(String appName) {

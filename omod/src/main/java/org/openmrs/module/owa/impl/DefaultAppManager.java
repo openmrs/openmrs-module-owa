@@ -46,6 +46,8 @@ import org.openmrs.module.owa.AppRequirements;
 import org.openmrs.module.owa.AppRequiredModule;
 import org.openmrs.module.owa.AppManager;
 import org.openmrs.module.owa.OwaListener;
+import org.openmrs.module.owa.utils.OwaUtils;
+import org.openmrs.module.owa.utils.InvalidAppFileException;
 import org.openmrs.util.OpenmrsConstants;
 import org.springframework.beans.factory.annotation.Autowired;
 
@@ -111,13 +113,18 @@ public class DefaultAppManager implements AppManager {
 		String deployedName = fileName.substring(0, fileName.lastIndexOf('.'));
 		if(StringUtils.isNotBlank(app.getDeployedName())){
 			deployedName = app.getDeployedName();
+		}
+		OwaUtils.validateFileName(deployedName);
+		String dest = getAppFolderPath() + File.separator + deployedName;
+		validateZipEntries(file, dest);
+
+		if(StringUtils.isNotBlank(app.getDeployedName())){
 			//delete app deployed in the same directory
 			deleteApp(app.getDeployedName());
 		} else {
 			deleteApp(app.getName());
 		}
 
-		String dest = getAppFolderPath() + File.separator + deployedName;
 		unzip(file, dest);
 
 		// ---------------------------------------------------------------------
@@ -151,6 +158,25 @@ public class DefaultAppManager implements AppManager {
 		reloadApps(); // Reload app state
 	}
 	
+	/**
+	 * Throws an InvalidAppFileException if any entry of {@code file} would resolve outside {@code dest}. Call
+	 * before changing anything on disk.
+	 */
+	private void validateZipEntries(File file, String dest) throws IOException {
+		try (ZipFile zip = new ZipFile(file)) {
+			String destPath = new File(dest).getCanonicalPath() + File.separator;
+			Enumeration<? extends ZipArchiveEntry> entries = zip.getEntries();
+			while (entries.hasMoreElements()) {
+				ZipArchiveEntry entry = entries.nextElement();
+				String entryPath = new File(dest, entry.getName()).getCanonicalPath();
+				if (!(entryPath + File.separator).startsWith(destPath)) {
+					throw new InvalidAppFileException("Invalid entry in app archive: " + entry.getName());
+				}
+			}
+		}
+	}
+	
+	/** Extracts {@code file} into {@code dest}; entries must already have passed validateZipEntries. */
 	private void unzip(File file, String dest) throws IOException {
 		try (ZipFile zip = new ZipFile(file)) {
 			Enumeration<? extends ZipArchiveEntry> entries = zip.getEntries();
